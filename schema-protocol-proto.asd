@@ -1,7 +1,7 @@
 (defsystem "schema-protocol-proto"
   :version "0.4.1"
   :description "Protocol Buffers .proto parse/emit for schema-protocol"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "schema-protocol" "0.3.1") "closer-mop" "float-features" "uiop")
   :serial t
