@@ -1,0 +1,18 @@
+// Name lookup as protoc does it (DescriptorBuilder::LookupSymbol).
+syntax = "proto3";
+package scope.v1;
+
+message Inner { string top = 1; }
+
+message Outer {
+  message Inner { int32 a = 1; }
+  message Foo {
+    message Inner { int32 b = 1; }
+    Inner x = 1;            // Outer.Foo.Inner: innermost first
+    Outer.Inner y = 2;      // compound: "Outer" found at scope.v1 → Outer.Inner
+    .scope.v1.Inner z = 3;  // absolute
+    v1.Inner w = 4;         // "v1" is a package part → scope.v1.Inner
+  }
+  Inner i = 1;              // Outer.Inner
+  Foo.Inner j = 2;          // Outer.Foo.Inner
+}

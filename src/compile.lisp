@@ -62,18 +62,31 @@
       (dolist (m (getf file :messages)) (msg m nil)))))
 
 (defun %resolve (ref scope types)
-  "Type REF seen in SCOPE (a full name) → (kind . full-name), protobuf C++ rules
-simplified: try SCOPE, then each enclosing scope, then the root."
+  "Type REF seen in SCOPE (a message full name) → (kind . full-name), as
+protoc's DescriptorBuilder::LookupSymbol does it: look the first component
+of REF up in SCOPE, then each enclosing scope. A compound REF commits to the
+first scope where that component is a message, enum or package (no fallback
+further out); a simple one skips matches that are not types."
   (if (char= (char ref 0) #\.)
-      (let ((name (subseq ref 1)))
-        (let ((hit (gethash name types))) (and hit (cons hit name))))
-      (let ((parts (and scope (%split-dots scope))))
+      (let* ((name (subseq ref 1)) (hit (gethash name types)))
+        (and (member hit '(:message :enum :custom)) (cons hit name)))
+      (let* ((dot (position #\. ref))
+             (head (if dot (subseq ref 0 dot) ref))
+             (parts (and scope (%split-dots scope))))
         (loop
-          (let* ((name (%join (format nil "~{~a~^.~}" parts) ref))
-                 (hit (gethash name types)))
-            (when hit (return (cons hit name)))
-            (when (null parts) (return nil))
-            (setf parts (butlast parts)))))))
+          (let* ((prefix (format nil "~{~a~^.~}" parts))
+                 (hit (gethash (%join prefix head) types)))
+            (cond
+              ((null hit))
+              ((not dot)
+               (when (member hit '(:message :enum :custom))
+                 (return (cons hit (%join prefix head)))))
+              ((member hit '(:message :enum :package))
+               (let* ((full (%join prefix ref))
+                      (found (gethash full types)))
+                 (return (and (member found '(:message :enum :custom)) (cons found full)))))))
+          (when (null parts) (return nil))
+          (setf parts (butlast parts))))))
 
 ;;; Imports ----------------------------------------------------------------
 
@@ -111,12 +124,27 @@ the list of every class and enum symbol defined (imports included)."
   (let* ((files (%load-files text name import-paths))
          (types (make-hash-table :test #'equal))
          (defined '()))
-    ;; pass 1: names, shells, enums
+    ;; pass 1: names, shells, enums. Packages and registered custom types
+    ;; join the lookup table so names resolve as protoc resolves them.
+    (flet ((add-packages (name)
+             (let ((parts (%split-dots name)))
+               (loop for i from 1 to (length parts)
+                     for pkg = (format nil "~{~a~^.~}" (subseq parts 0 i))
+                     do (unless (gethash pkg types) (setf (gethash pkg types) :package))))))
+      (maphash (lambda (name pt)
+                 (declare (ignore pt))
+                 (let ((dot (position #\. name :from-end t)))
+                   (when dot (add-packages (subseq name 0 dot))))
+                 (setf (gethash name types) :custom))
+               *proto-types*)
+      (dolist (entry files)
+        (let ((pkg (getf (cdr entry) :package)))
+          (when pkg (add-packages pkg)))))
     (dolist (entry files)
       (%walk (cdr entry)
              (lambda (kind full node parent)
                (declare (ignore node parent))
-               (when (gethash full types)
+               (when (member (gethash full types) '(:message :enum))
                  (%proto-error nil nil "~a defined twice" full))
                (setf (gethash full types) kind))))
     (dolist (entry files)
@@ -125,7 +153,7 @@ the list of every class and enum symbol defined (imports included)."
                (lambda (kind full node parent)
                  (let ((sym (%type-symbol full package)))
                    (ecase kind
-                     (:enum (%define-enum sym full node parent file))
+                     (:enum (%define-enum sym full node parent file (car entry)))
                      (:message
                       (closer-mop:ensure-class
                        sym :metaclass (find-class 'schema-protocol:schema-class)
@@ -152,14 +180,14 @@ the list of every class and enum symbol defined (imports included)."
                              *proto-classes*)))))
       (values pick (nreverse defined)))))
 
-(defun %define-enum (sym full node parent file)
+(defun %define-enum (sym full node parent file file-name)
   (schema-protocol:register-enum
    sym (mapcar (lambda (v) (list (intern (%lisp-case (first v)) :keyword) (second v)
                                     :aliases (list (first v))))
                (getf node :values)))
   (setf (gethash sym *proto-enums*)
         (list :full-name full :name (getf node :name) :parent parent
-              :package (getf file :package) :values (getf node :values)
+              :package (getf file :package) :file file-name :values (getf node :values)
               :reserved (getf node :reserved) :options (getf node :options))))
 
 (defun %option (options name)
@@ -192,10 +220,9 @@ the list of every class and enum symbol defined (imports included)."
             ((eq (car hit) :enum)
              (values (%type-symbol (cdr hit) package)
                      (list :enum (cdr hit) :type :i32 :encoding :varint)))
-            ((find-proto-type ref)
-             (let ((pt (find-proto-type ref)))
-               (values (proto-type-lisp-type pt)
-                       (list :well-known (string-left-trim "." ref) :encoding :bytes))))
+            ((eq (car hit) :custom)
+             (values (proto-type-lisp-type (find-proto-type (cdr hit)))
+                     (list :well-known (cdr hit) :encoding :bytes)))
             (t (%proto-error nil nil "unknown type ~s in ~a" ref scope)))))))
 
 (defun %define-message (sym full node parent file file-name types package)
@@ -260,7 +287,7 @@ the list of every class and enum symbol defined (imports included)."
                                   (when (getf field :oneof) (list :oneof (getf field :oneof)))
                                   (when (getf field :group) (list :group t))
                                   (when (getf field :options) (list :options (getf field :options))))))
-       (when (and default (not (eq default :aggregate)))
+       (when default
          (list :initform (%default-value default facts)
                :initfunction (let ((v (%default-value default facts))) (lambda () v))))))))
 
@@ -268,7 +295,7 @@ the list of every class and enum symbol defined (imports included)."
   (cond
     ((eq default :true) t)
     ((eq default :false) nil)
-    ((getf facts :enum) (intern (%lisp-case default) :keyword))
+    ((getf facts :enum) (intern (%lisp-case (if (consp default) (second default) default)) :keyword))
     ((and (equal (getf facts :scalar) "bytes") (stringp default))
      (map '(vector (integer 0 255)) #'char-code default))
     ((and (member (getf facts :scalar) '("float" "double") :test #'equal) (integerp default))

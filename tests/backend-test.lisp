@@ -131,7 +131,7 @@
             (or (zerop code) (progn (format t "~&protoc: ~a~%" err) nil)))))))
 
 (deftest round-trip
-  (dolist (file '("geo.proto" "legacy.proto"))
+  (dolist (file '("geo.proto" "legacy.proto" "scope.proto"))
     (multiple-value-bind (main all) (%parse file)
       (declare (ignore main))
       (let* ((own (remove-if (lambda (c)
@@ -153,3 +153,94 @@
           (if (eq r :skip)
               (skip "protoc not installed")
               (ok r (format nil "protoc accepts emitted ~a" file))))))))
+
+;;; protoc gold: tests/fixtures/*.golden.sexp come from protoc's own
+;;; descriptors (tools/golden.py), so CI checks against protoc without it.
+
+(defun %golden (file)
+  (with-open-file (s (%fixture (format nil "~a.golden.sexp" (pathname-name file))))
+    (let ((*read-eval* nil) (*package* (find-package '#:schema-protocol-proto/tests)))
+      (read s))))
+
+(defun %field-row (f)
+  (let ((label (getf f :label)))
+    (list (getf f :name) (getf f :number)
+          (and label (string-downcase (symbol-name label)))
+          (cond ((getf f :map) "map")
+                ((getf f :group) "group")
+                ((or (getf f :message) (getf f :well-known)) "message")
+                ((getf f :enum) "enum")
+                (t (getf f :scalar)))
+          (cond ((getf f :map) (list (getf (getf f :map) :key) (getf (getf f :map) :value)))
+                (t (or (getf f :message) (getf f :well-known) (getf f :enum))))
+          (getf f :oneof)
+          (and (getf f :packed) t))))
+
+(defun %ours (all file)
+  "Golden-shaped facts for the classes and enums in ALL that came from FILE."
+  (flet ((by-name (rows) (sort (copy-list rows) #'string< :key #'first)))
+    (list :messages
+          (by-name
+           (loop for c in all
+                 unless (or (symbolp c)
+                            (not (equal file (schema-protocol:schema-annotation c :proto :file))))
+                   collect (list (schema-protocol:schema-annotation c :proto :full-name)
+                                 (loop for s in (closer-mop:class-slots (schema-protocol:finalize-schema c))
+                                       for f = (schema-protocol:slot-annotation s :proto)
+                                       when f collect (%field-row f)))))
+          :enums
+          (by-name
+           (loop for e in all
+                 when (and (symbolp e) (equal file (getf (proto-enum-info e) :file)))
+                   collect (let ((info (proto-enum-info e)))
+                             (list (getf info :full-name)
+                                   (mapcar (lambda (v) (list (first v) (second v))) (getf info :values)))))))))
+
+(defun %gold-sorted (gold)
+  (list :messages (sort (copy-list (getf gold :messages)) #'string< :key #'first)
+        :enums (sort (copy-list (getf gold :enums)) #'string< :key #'first)))
+
+(deftest matches-protoc
+  (dolist (file '("geo.proto" "legacy.proto" "scope.proto" "options.proto"))
+    (let ((gold (%gold-sorted (%golden file))))
+      (multiple-value-bind (main all) (%parse file)
+        (declare (ignore main))
+        (ok (equal gold (%ours all file)) (format nil "~a: parse = protoc" file))
+        (let ((text (emit-proto (remove-if (lambda (x)
+                                             (if (symbolp x)
+                                                 (not (equal file (getf (proto-enum-info x) :file)))
+                                                 (not (equal file (schema-protocol:schema-annotation x :proto :file)))))
+                                           all))))
+          (multiple-value-bind (m2 all2)
+              (schema-protocol:parse-schema text :format :proto :import-paths (%imp))
+            (declare (ignore m2))
+            (ok (equal gold (%ours all2 "<string>")) (format nil "~a: emit → parse = protoc" file))))))))
+
+(deftest scoping-errors
+  (testing "a compound name commits to the first scope that has its head (protoc)"
+    (ok (signals (schema-protocol:parse-schema
+                  "syntax = \"proto3\"; message A { message B {} }
+                   message C { message A {} A.B f = 1; }" :format :proto)
+                 'proto-schema-error)))
+  (ok (signals (schema-protocol:parse-schema
+                "syntax = \"proto3\"; message M { reserved 1, \"x\"; }" :format :proto)
+               'proto-schema-error)
+      "numbers and names in one reserved statement"))
+
+(deftest aggregate-options
+  (let* ((c (%parse "options.proto" :message "Guarded"))
+         (rule (cdr (assoc "(rule)" (getf (%facts c "name") :options) :test #'string=))))
+    (ok (equal '(:message ("expr" . "len > 0") ("codes" :list 1 -2)
+                 ("nested" :message ("expr" . "x")) ("level" :ident "LEVEL_HIGH"))
+               rule))
+    (ok (equal '(("(rule).expr" . "n >= 0") ("deprecated" . :true)) (getf (%facts c "n") :options)))
+    (ok (equal '(("(tag)" . "g\"q")) (schema-protocol:schema-annotation c :proto :options)))
+    (ok (equal '(:ident "CODE_SIZE")
+               (cdr (assoc "optimize_for" (schema-protocol:schema-annotation c :proto :file-options)
+                           :test #'string=))))
+    (let ((text (emit-proto c)))
+      (ok (search "[(rule) = { expr: \"len > 0\" codes: [1, -2] nested { expr: \"x\" } level: LEVEL_HIGH }]" text))
+      (ok (search "option optimize_for = CODE_SIZE;" text))
+      (ok (equal rule (cdr (assoc "(rule)" (getf (%facts (schema-protocol:parse-schema text :format :proto :message "Guarded") "name") :options)
+                                  :test #'string=)))
+          "aggregate survives emit → parse"))))
