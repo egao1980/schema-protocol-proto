@@ -21,10 +21,14 @@ Protocol Buffers `.proto` parse and emit for [schema-protocol](https://github.co
   - numeric `:type` uses [buffer-protocol](https://github.com/egao1980/buffer-protocol) names (`:i32 :u64 :f64 :u8`), so packed fixed-width fields can land in zero-copy buffers.
   - enums: `proto-enum-info`; lookup by proto name: `find-proto-class`.
 - **Custom types** (like `register-yaml-tag` in yaml-protocol): `(register-proto-type "acme.Money" :lisp-type 'rational :file "acme/money.proto" :decode … :encode …)`. Well-known `google.protobuf.*` types come registered (shapes only; codecs live on the protobuf side). Their imports need no file on disk.
-- **Emit** from parsed classes keeps numbers, labels, options (aggregate `{…}` option values are dropped). Plain `defschema` classes emit too: numbers by slot order, scalars from slot types.
+- **Names resolve as protoc resolves them** (`DescriptorBuilder::LookupSymbol`): innermost scope first, and a compound name commits to the first scope that has its head. Emit writes the shortest name that resolves back to the same type from the field's scope.
+- **Option values:** numbers, strings, `:true` / `:false`, `:inf` / `:-inf` / `:nan`, `(:ident "CODE_SIZE")` for enum-style names, and text-format aggregates `(:message ("expr" . "x") ("codes" :list 1 2) ("nested" :message …))`. All are written back as read.
+- **Emit** from parsed classes keeps numbers, labels, options. Plain `defschema` classes emit too: numbers by slot order, scalars from slot types.
 - Errors: `proto-schema-error` (a `schema-error`) with file, line, column.
 
-Tests check emit → parse round trips, and that `protoc` accepts the emitted files when it is installed.
+Tests compare parse, and emit → parse, against golden facts made from protoc's own descriptors (`tools/golden.py`, run with `uv run --with protobuf python tools/golden.py`), so CI needs no protoc. With protoc installed they also check that it accepts the emitted files.
+
+Known gaps: `extend` blocks and services are skipped; float defaults `inf` / `nan` stay keywords (`:inf` …).
 
 ## License
 

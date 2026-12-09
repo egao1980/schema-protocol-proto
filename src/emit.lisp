@@ -2,7 +2,7 @@
 
 ;;; Schema classes → .proto text.
 ;;; Classes from COMPILE-PROTO carry :proto annotations and come back as
-;;; written (aggregate option values excepted). Plain DEFSCHEMA classes get
+;;; written. Plain DEFSCHEMA classes get
 ;;; numbers by slot order and scalars from their types.
 
 (defun %emit-class-facts (class)
@@ -50,12 +50,40 @@
 
 (defun %ind (n) (make-string n :initial-element #\Space))
 
-(defun %relative (full package)
-  "Type name as written from inside PACKAGE."
-  (let ((prefix (and package (format nil "~a." package))))
-    (if (and prefix (> (length full) (length prefix)) (string= prefix full :end2 (length prefix)))
-        (subseq full (length prefix))
-        (if package (format nil ".~a" full) full))))
+(defvar *emit-types* nil
+  "Lookup table (full name → :message / :enum / :custom / :package) for EMIT-PROTO.")
+
+(defun %emit-table ()
+  (let ((types (make-hash-table :test #'equal)))
+    (flet ((add-packages (name)
+             (when name
+               (let ((parts (%split-dots name)))
+                 (loop for i from 1 to (length parts)
+                       for pkg = (format nil "~{~a~^.~}" (subseq parts 0 i))
+                       do (unless (gethash pkg types) (setf (gethash pkg types) :package)))))))
+      (maphash (lambda (name pt)
+                 (declare (ignore pt))
+                 (let ((dot (position #\. name :from-end t)))
+                   (when dot (add-packages (subseq name 0 dot))))
+                 (setf (gethash name types) :custom))
+               *proto-types*)
+      (maphash (lambda (name thing)
+                 (add-packages (if (symbolp thing)
+                                   (getf (gethash thing *proto-enums*) :package)
+                                   (schema-protocol:schema-annotation thing :proto :package)))
+                 (setf (gethash name types) (if (symbolp thing) :enum :message)))
+               *proto-classes*))
+    types))
+
+(defun %relative (full scope)
+  "Shortest name for FULL that resolves back to FULL from SCOPE (protoc's
+lookup), else the absolute .FULL."
+  (let ((parts (%split-dots full)))
+    (or (loop for k from (1- (length parts)) downto 0
+              for candidate = (format nil "~{~a~^.~}" (nthcdr k parts))
+              for hit = (%resolve candidate scope *emit-types*)
+              when (and hit (equal (cdr hit) full)) return candidate)
+        (format nil ".~a" full))))
 
 (defun %const-text (v)
   (cond
@@ -64,6 +92,17 @@
     ((eq v :inf) "inf")
     ((eq v :-inf) "-inf")
     ((eq v :nan) "nan")
+    ((and (consp v) (eq (first v) :ident)) (second v))
+    ((and (consp v) (eq (first v) :list))
+     (format nil "[~{~a~^, ~}]" (mapcar #'%const-text (rest v))))
+    ((and (consp v) (eq (first v) :message))
+     (format nil "{ ~{~a~^ ~} }"
+             (mapcar (lambda (f)
+                       (let ((val (cdr f)))
+                         (if (and (consp val) (eq (first val) :message))
+                             (format nil "~a ~a" (car f) (%const-text val))
+                             (format nil "~a: ~a" (car f) (%const-text val)))))
+                     (rest v))))
     ((integerp v) (format nil "~d" v))
     ((floatp v) (let ((*read-default-float-format* 'double-float)) (prin1-to-string v)))
     ((stringp v)
@@ -80,25 +119,15 @@
        (write-char #\" s)))
     (t (princ-to-string v))))
 
-(defun %ident-option-p (name v)
-  "Enum-valued options (optimize_for = SPEED) are written bare."
-  (declare (ignore name))
-  (and (stringp v) (plusp (length v)) (every (lambda (c) (or (alphanumericp c) (char= c #\_))) v)
-       (alpha-char-p (char v 0)) (every (lambda (c) (or (upper-case-p c) (digit-char-p c) (char= c #\_))) v)))
+(defun %option-text (opt)
+  (format nil "~a = ~a" (car opt) (%const-text (cdr opt))))
 
-(defun %option-text (opt quote-strings)
-  (let ((name (car opt)) (v (cdr opt)))
-    (format nil "~a = ~a" name
-            (if (and quote-strings (%ident-option-p name v)) v
-                (if (and (not quote-strings) (stringp v)) v (%const-text v))))))
-
-(defun %options-written (options)
-  (remove :aggregate options :key #'cdr))
+(defun %options-written (options) options)
 
 (defun %field-options-text (options)
   (let ((opts (%options-written options)))
     (if opts
-        (format nil " [~{~a~^, ~}]" (mapcar (lambda (o) (%option-text o t)) opts))
+        (format nil " [~{~a~^, ~}]" (mapcar (lambda (o) (%option-text o)) opts))
         "")))
 
 (defun %ranges-text (ranges)
@@ -116,19 +145,19 @@
     (when numbers (format out "~areserved ~a;~%" (%ind indent) (%ranges-text numbers)))
     (when names (format out "~areserved ~a;~%" (%ind indent) (%ranges-text names)))))
 
-(defun %field-type-text (f package)
+(defun %field-type-text (f scope)
   (cond
     ((getf f :map)
      (let ((m (getf f :map)))
        (format nil "map<~a, ~a>" (getf m :key)
                (let ((v (getf m :value)))
-                 (if (scalar-info v) v (%relative v package))))))
+                 (if (scalar-info v) v (%relative v scope))))))
     ((getf f :scalar))
-    ((getf f :message) (%relative (getf f :message) package))
-    ((getf f :enum) (%relative (getf f :enum) package))
-    ((getf f :well-known) (format nil ".~a" (getf f :well-known)))))
+    ((getf f :message) (%relative (getf f :message) scope))
+    ((getf f :enum) (%relative (getf f :enum) scope))
+    ((getf f :well-known) (%relative (getf f :well-known) scope))))
 
-(defun %emit-field (f syntax package out indent)
+(defun %emit-field (f syntax scope out indent)
   (let ((label (getf f :label)))
     (format out "~a~@[~(~a~) ~]~a ~a = ~d~a;~%"
             (%ind indent)
@@ -137,7 +166,7 @@
                   ((eq label :required) label)
                   ((eq label :repeated) label)
                   ((and (null label) (equal syntax "proto2") (not (getf f :oneof))) "optional"))
-            (%field-type-text f package)
+            (%field-type-text f scope)
             (getf f :name) (getf f :number)
             (%field-options-text (getf f :options)))))
 
@@ -146,7 +175,7 @@
   (let ((e (gethash sym *proto-enums*)))
     (format out "~aenum ~a {~%" (%ind indent) (getf e :name))
     (dolist (o (%options-written (getf e :options)))
-      (format out "~aoption ~a;~%" (%ind (+ indent 2)) (%option-text o t)))
+      (format out "~aoption ~a;~%" (%ind (+ indent 2)) (%option-text o)))
     (%emit-reserved (getf e :reserved) out (+ indent 2))
     (dolist (v (getf e :values))
       (format out "~a~a = ~d~a;~%" (%ind (+ indent 2)) (first v) (second v)
@@ -161,7 +190,7 @@
          (groups (remove-if-not (lambda (f) (getf f :group)) fields)))
     (format out "~amessage ~a {~%" (%ind indent) (getf facts :name))
     (dolist (o (%options-written (getf facts :options)))
-      (format out "~aoption ~a;~%" (%ind (+ indent 2)) (%option-text o t)))
+      (format out "~aoption ~a;~%" (%ind (+ indent 2)) (%option-text o)))
     (%emit-reserved (getf facts :reserved) out (+ indent 2))
     (dolist (kid (gethash full kids))
       (if (symbolp kid)
@@ -183,14 +212,14 @@
                        (%field-options-text (getf f :options)))
                (%emit-message-body kid kids package out (+ indent 2))
                (format out "~a}~%" (%ind (+ indent 2)))))
-            ((null oneof) (%emit-field f syntax package out (+ indent 2)))
+            ((null oneof) (%emit-field f syntax full out (+ indent 2)))
             ((member oneof done-oneofs :test #'string=))
             (t
              (push oneof done-oneofs)
              (format out "~aoneof ~a {~%" (%ind (+ indent 2)) oneof)
              (dolist (g fields)
                (when (equal (getf g :oneof) oneof)
-                 (%emit-field (list* :label nil g) syntax package out (+ indent 4))))
+                 (%emit-field (list* :label nil g) syntax full out (+ indent 4))))
              (format out "~a}~%" (%ind (+ indent 2))))))))
     (format out "~a}~%" (%ind indent))))
 
@@ -267,6 +296,7 @@
               (let ((file (proto-type-file (find-proto-type wk))))
                 (when file (pushnew file imports :test #'string=))))))))
     (maphash (lambda (k v) (setf (gethash k kids) (nreverse v))) kids)
+    (let ((*emit-types* (%emit-table)))
     (with-output-to-string (out)
       (if (getf facts :edition)
           (format out "edition = ~s;~%" (getf facts :edition))
@@ -275,7 +305,7 @@
       (let ((fopts (%options-written (getf facts :file-options))))
         (when fopts
           (terpri out)
-          (dolist (o fopts) (format out "option ~a;~%" (%option-text o t)))))
+          (dolist (o fopts) (format out "option ~a;~%" (%option-text o)))))
       (when imports
         (terpri out)
         (dolist (i (sort imports #'string<)) (format out "import ~s;~%" i)))
@@ -283,4 +313,4 @@
         (terpri out)
         (if (symbolp x)
             (%emit-enum x package out 0)
-            (%emit-message x kids package out 0))))))
+            (%emit-message x kids package out 0)))))))

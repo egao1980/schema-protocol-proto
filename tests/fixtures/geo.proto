@@ -11,7 +11,8 @@ option optimize_for = SPEED;
 
 /* A located thing. */
 message Place {
-  reserved 9, 12 to 14, "old_name";
+  reserved 9, 12 to 14;
+  reserved "old_name";
   string name = 1;
   repeated sint32 deltas = 2;
   repeated double weights = 3 [packed = false];

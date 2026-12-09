@@ -55,27 +55,94 @@
     (* sign (second (%advance)))))
 
 (defun %constant ()
+  "Option value: integer, double-float, :inf / :-inf / :nan, string,
+:true / :false, (:ident \"NAME\") for enum-style names, or a text-format
+aggregate (:message (\"field\" . value) …)."
   (cond
     ((eq (%kind) :string) (%string-lit))
-    ((%sym-p #\{) (%skip-balanced #\{ #\}) :aggregate)
+    ((%sym-p #\{) (%aggregate #\{ #\}))
     ((or (%sym-p #\-) (%sym-p #\+) (member (%kind) '(:int :float)))
-     (let ((sign 1))
-       (cond ((%sym-p #\-) (%advance) (setf sign -1))
-             ((%sym-p #\+) (%advance)))
-       (case (%kind)
-         (:int (* sign (second (%advance))))
-         (:float (let ((v (second (%advance))))
-                   (case v
-                     (:inf (if (= sign 1) :inf :-inf))
-                     (:nan :nan)
-                     (t (* sign v)))))
-         (t (%fail "expected a number, got ~a" (%describe))))))
+     (%signed-number))
     ((eq (%kind) :ident)
      (let ((id (%ident)))
        (cond ((string= id "true") :true)
              ((string= id "false") :false)
-             (t id))))
+             (t (list :ident id)))))
     (t (%fail "expected a constant, got ~a" (%describe)))))
+
+(defun %signed-number ()
+  (let ((sign 1))
+    (cond ((%sym-p #\-) (%advance) (setf sign -1))
+          ((%sym-p #\+) (%advance)))
+    (case (%kind)
+      (:int (* sign (second (%advance))))
+      (:float (let ((v (second (%advance))))
+                (case v
+                  (:inf (if (= sign 1) :inf :-inf))
+                  (:nan :nan)
+                  (t (* sign v)))))
+      (t (%fail "expected a number, got ~a" (%describe))))))
+
+;;; Text-format aggregates (option values in braces):
+;;;   { a: 1 b: "x" c { d: 2 } [ext.name]: 3 list: [1, 2] e: ENUM }
+;;; → (:message ("a" . 1) ("b" . "x") ("c" :message ("d" . 2))
+;;;             ("[ext.name]" . 3) ("list" :list 1 2) ("e" :ident "ENUM"))
+;;; A repeated field written twice stays two entries, in order.
+
+(defun %aggregate (open close)
+  (%expect-sym open)
+  (let ((fields '()))
+    (loop until (%sym-p close)
+          do (when (eq (%kind) :eof) (%fail "unterminated aggregate"))
+             (let ((name (%aggregate-field-name)))
+               (let ((colon (when (%sym-p #\:) (%advance) t)))
+                 (push (cons name (%aggregate-value colon)) fields)))
+             (when (or (%sym-p #\,) (%sym-p #\;)) (%advance)))
+    (%advance)
+    (cons :message (nreverse fields))))
+
+(defun %aggregate-field-name ()
+  (cond
+    ((%sym-p #\[)
+     (%advance)
+     (prog1 (with-output-to-string (s)
+              (write-char #\[ s)
+              ;; extension name, or Any type URL: host/full.Name
+              (loop (cond ((%sym-p #\]) (return))
+                          ((eq (%kind) :eof) (%fail "unterminated [name]"))
+                          ((eq (%kind) :ident) (write-string (%ident) s))
+                          ((eq (%kind) :symbol) (write-char (second (%advance)) s))
+                          (t (%fail "bad [name] part ~a" (%describe)))))
+              (write-char #\] s))
+       (%advance)))
+    (t (%ident))))
+
+(defun %aggregate-value (colon)
+  (cond
+    ((%sym-p #\{) (%aggregate #\{ #\}))
+    ((%sym-p #\<) (%aggregate #\< #\>))
+    ((not colon) (%fail "expected \":\" before a scalar value, got ~a" (%describe)))
+    ((%sym-p #\[)
+     (%advance)
+     (let ((items '()))
+       (loop until (%sym-p #\])
+             do (push (if (or (%sym-p #\{) (%sym-p #\<)) (%aggregate-value nil) (%aggregate-value t))
+                      items)
+                (cond ((%sym-p #\,) (%advance))
+                      ((not (%sym-p #\])) (%fail "expected \",\" or \"]\", got ~a" (%describe)))))
+       (%advance)
+       (cons :list (nreverse items))))
+    ((eq (%kind) :string) (%string-lit))
+    ((or (%sym-p #\-) (%sym-p #\+) (member (%kind) '(:int :float)))
+     (if (and (%sym-p #\-) (eq (first (second *tokens*)) :ident))
+         (progn (%advance) (list :ident (concatenate 'string "-" (%ident))))
+         (%signed-number)))
+    ((eq (%kind) :ident)
+     (let ((id (%ident)))
+       (cond ((member id '("true" "True" "t") :test #'string=) :true)
+             ((member id '("false" "False" "f") :test #'string=) :false)
+             (t (list :ident id)))))
+    (t (%fail "expected a value, got ~a" (%describe)))))
 
 (defun %skip-balanced (open close)
   (%expect-sym open)
@@ -119,16 +186,24 @@
           finally (%expect-sym #\]))))
 
 (defun %ranges ()
-  "reserved / extensions body: ranges, quoted names or (editions) identifiers."
-  (loop collect (cond
-                  ((eq (%kind) :string) (%string-lit))
-                  ((and (eq (%kind) :ident) (not (%word-p "max"))) (%ident))
-                  (t (let ((lo (%int-lit)))
-                       (if (%word-p "to")
-                           (progn (%advance)
+  "reserved / extensions body: number ranges, or names (quoted, or editions
+identifiers). One statement holds one kind, as protoc requires."
+  (let ((names (or (eq (%kind) :string)
+                   (and (eq (%kind) :ident) (not (%word-p "max"))))))
+    (loop collect (if names
+                      (cond ((eq (%kind) :string) (%string-lit))
+                            ((eq (%kind) :ident) (%ident))
+                            (t (%fail "expected a field name, got ~a (numbers and names go in separate statements)"
+                                      (%describe))))
+                      (if (or (eq (%kind) :string) (eq (%kind) :ident))
+                          (%fail "expected a field number, got ~a (numbers and names go in separate statements)"
+                                 (%describe))
+                          (let ((lo (%int-lit)))
+                            (if (%word-p "to")
+                                (progn (%advance)
                                   (cons lo (if (%word-p "max") (progn (%advance) :max) (%int-lit))))
-                           lo))))
-        while (%sym-p #\,) do (%advance)))
+                                lo))))
+          while (%sym-p #\,) do (%advance))))
 
 (defun %field (label &key oneof)
   "TYPE NAME = NUMBER [opts] ; — or a proto2 group. → (values field nested-message)."

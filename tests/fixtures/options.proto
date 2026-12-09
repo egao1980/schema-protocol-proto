@@ -1,0 +1,26 @@
+syntax = "proto3";
+package opts;
+
+import "google/protobuf/descriptor.proto";
+
+option java_multiple_files = true;
+option optimize_for = CODE_SIZE;
+
+message Rule {
+  string expr = 1;
+  repeated int32 codes = 2;
+  Rule nested = 3;
+  Level level = 4;
+}
+
+enum Level { LEVEL_UNSPECIFIED = 0; LEVEL_HIGH = 1; }
+
+extend google.protobuf.FieldOptions { Rule rule = 50000; }
+extend google.protobuf.MessageOptions { string tag = 50001; }
+
+message Guarded {
+  option (tag) = "g\"q";
+  string name = 1 [(rule) = { expr: "len > 0" codes: [1, -2] nested { expr: "x" } level: LEVEL_HIGH }];
+  int32 n = 2 [(rule).expr = "n >= 0", deprecated = true];
+  double ratio = 3 [(rule) = { expr: "inf" }];
+}
