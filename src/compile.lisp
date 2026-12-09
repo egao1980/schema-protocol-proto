@@ -16,6 +16,10 @@
 (defvar *proto-enums* (make-hash-table :test #'eq)
   "Enum symbol → (:full-name :name :parent :package :values ((\"RED\" 1 opts) …) :reserved :options).")
 
+(defvar *proto-files* (make-hash-table :test #'equal)
+  "File name → (:name :package :syntax :edition :imports :options :messages :enums
+:extends :services) for every parsed file. Messages / enums are full names.")
+
 (defvar *proto-classes* (make-hash-table :test #'equal)
   "Full proto name → schema class or enum symbol, for every parsed type.")
 
@@ -168,7 +172,17 @@ the list of every class and enum symbol defined (imports included)."
                (lambda (kind full node parent)
                  (when (eq kind :message)
                    (%define-message (%type-symbol full package) full node parent file
-                                    (car entry) types package))))))
+                                    (car entry) types package))))
+        (let ((pkg (getf file :package)))
+          (setf (gethash (car entry) *proto-files*)
+                (list :name (car entry) :package pkg :syntax (getf file :syntax)
+                      :edition (getf file :edition) :imports (getf file :imports)
+                      :options (getf file :options)
+                      :messages (mapcar (lambda (m) (%join pkg (getf m :name))) (getf file :messages))
+                      :enums (mapcar (lambda (e) (%join pkg (getf e :name))) (getf file :enums))
+                      :extends (%resolve-extends (getf file :extends) pkg file types package)
+                      :services (mapcar (lambda (svc) (%resolve-service svc pkg types))
+                                        (getf file :services)))))))
     (let* ((main (cdr (car (last files))))
            (pick (cond
                    (message
@@ -239,7 +253,9 @@ the list of every class and enum symbol defined (imports included)."
                             :package (getf file :package) :syntax (getf file :syntax)
                             :edition (getf file :edition) :file file-name
                             :file-options (getf file :options)
+                            :extends (%resolve-extends (getf node :extends) full file types package)
                             :oneofs (getf node :oneofs) :reserved (getf node :reserved)
+                            :extension-ranges (getf node :extension-ranges)
                             :options (getf node :options))))))
 
 (defun %field-slot (field scope file types package)
@@ -300,4 +316,54 @@ the list of every class and enum symbol defined (imports included)."
      (map '(vector (integer 0 255)) #'char-code default))
     ((and (member (getf facts :scalar) '("float" "double") :test #'equal) (integerp default))
      (coerce default 'double-float))
+    ((eq default :inf) float-features:double-float-positive-infinity)
+    ((eq default :-inf) float-features:double-float-negative-infinity)
+    ((eq default :nan) float-features:double-float-nan)
     (t default)))
+
+
+;;; Extensions and services ----------------------------------------------
+
+(defun %resolve-or-keep (ref scope types)
+  "Full name of REF from SCOPE; a name nothing defines (an extendee in an
+unread import such as google/protobuf/descriptor.proto) stays as written."
+  (let ((hit (%resolve ref scope types)))
+    (if hit (cdr hit) (string-left-trim "." ref))))
+
+(defun %resolve-extends (extends scope file types package)
+  "Parsed extend blocks → ((:extendee full :scope SCOPE :fields (facts …)) …).
+Field facts are as in slot annotations, plus :full-name."
+  (loop for ext in extends
+        collect (list :extendee (%resolve-or-keep (getf ext :extendee) scope types)
+                      :scope scope
+                      :fields
+                      (loop for field in (getf ext :fields)
+                            collect (multiple-value-bind (lisp facts)
+                                        (%field-type (getf field :type) scope types package)
+                                      (declare (ignore lisp))
+                                      (append (list :name (getf field :name)
+                                                    :full-name (%join scope (getf field :name))
+                                                    :number (getf field :number)
+                                                    :label (getf field :label))
+                                              facts
+                                              (when (%packed-p field (and (getf facts :scalar)
+                                                                          (scalar-info (getf facts :scalar)))
+                                                               file)
+                                                (list :packed t))
+                                              (when (getf field :options)
+                                                (list :options (getf field :options)))))))))
+
+(defun %resolve-service (svc scope types)
+  (list :name (getf svc :name) :full-name (%join scope (getf svc :name))
+        :options (getf svc :options)
+        :methods (loop for m in (getf svc :methods)
+                       collect (flet ((ref (name)
+                                        (let ((hit (%resolve name scope types)))
+                                          (unless (member (car hit) '(:message :custom))
+                                            (%proto-error nil nil "rpc ~a: ~s is not a message"
+                                                          (getf m :name) name))
+                                          (cdr hit))))
+                                 (list :name (getf m :name)
+                                       :input (ref (getf m :input)) :input-stream (getf m :input-stream)
+                                       :output (ref (getf m :output)) :output-stream (getf m :output-stream)
+                                       :options (getf m :options))))))
