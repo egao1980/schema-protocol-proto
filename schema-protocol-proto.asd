@@ -3,10 +3,15 @@
   :description "Protocol Buffers .proto parse/emit for schema-protocol"
   :author "egao1980"
   :license "MIT"
-  :depends-on ((:version "schema-protocol" "0.3.0"))
+  :depends-on ((:version "schema-protocol" "0.3.1") "closer-mop" "uiop")
   :serial t
   :pathname "src"
   :components ((:file "package")
+               (:file "lexer")
+               (:file "parser")
+               (:file "types")
+               (:file "compile")
+               (:file "emit")
                (:file "backend"))
   :in-order-to ((test-op (test-op "schema-protocol-proto/tests"))))
 
