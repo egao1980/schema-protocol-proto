@@ -26,6 +26,7 @@ Protocol Buffers `.proto` parse and emit for [schema-protocol](https://github.co
 - **Files:** `(find-proto-file "geo.proto")` → `(:package :syntax :imports :options :messages :enums :types :extends :services)`; `:types` lists every message and enum, nested ones too. Extends nested in a message are in its class annotation `:extends`. Extension fields carry the slot facts plus `:full-name`; extendees not read (such as `google.protobuf.FieldOptions`) keep their written name. Group extensions are not supported.
 - **Emit** from parsed classes keeps numbers, labels, options. `(emit-proto "geo.proto")` writes a whole parsed file back: imports as written (`public` / `weak`), options, types, extends, services. Plain `defschema` classes emit too: numbers by slot order, scalars from slot types.
 - Errors: `proto-schema-error` (a `schema-error`) with file, line, column.
+- **Oneofs:** `parse` / `validate` allow at most one member of each oneof (a `schema-validation-error` at the extra member, naming the oneof). Classes made from a .proto share the plain mixin `proto-message`.
 
 Tests compare parse, and emit → parse, against golden facts made from protoc's own descriptors (`tools/golden.py`, run with `uv run --with protobuf python tools/golden.py`), so CI needs no protoc. Extensions and services are in the golden facts too. With protoc installed, the tests also check that it accepts each emitted file.
 

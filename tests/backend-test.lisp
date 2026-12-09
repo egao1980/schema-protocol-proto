@@ -286,3 +286,41 @@
   (ok (equal "LAT-LNG-VALUE" (proto-lisp-name "latLng_value")))
   (ok (equal "latE7" (proto-json-name "lat_e7")))
   (ok (equal "regionId" (proto-json-name "region_id"))))
+
+(defun %oneof-table (&rest kvs)
+  (let ((h (make-hash-table :test #'equal)))
+    (loop for (k v) on kvs by #'cddr do (setf (gethash k h) v))
+    h))
+
+(defun %oneof-issues (class &rest kvs)
+  "Issues PARSE signals for the table KVS, or :OK when it parses."
+  (handler-case (progn (schema-protocol:parse class (apply #'%oneof-table kvs)) :ok)
+    (schema-protocol:schema-validation-error (e)
+      (schema-protocol:schema-validation-error-issues e))))
+
+(deftest oneof-at-most-one
+  (dolist (syntax '("proto3" "proto2"))
+    (let* ((full (format nil "oneofs.~a.Pay" syntax))
+           (class (schema-protocol:parse-schema
+                   (format nil "syntax = ~s; package oneofs.~a;
+message Pay { oneof pay { string card = 1; string voucher = 2; int32 points = 3; }
+              optional string note = 4; }" syntax syntax)
+                   :format :proto :message "Pay")))
+      (ok (eq class (find-proto-class full)))
+      (ok (typep (make-instance class) 'proto-message))
+      (ok (eq :ok (%oneof-issues class)) (format nil "~a: no member" syntax))
+      (ok (eq :ok (%oneof-issues class "card" "t" "note" "n")) (format nil "~a: one member" syntax))
+      (let ((issues (%oneof-issues class "card" "t" "voucher" "v")))
+        (ok (and (listp issues) (= 1 (length issues))) (format nil "~a: two members" syntax))
+        (when (listp issues)
+          (ok (equal '("voucher") (schema-protocol:schema-issue-path (first issues))))
+          (ok (search "oneof pay" (schema-protocol:schema-issue-message (first issues))))
+          (ok (search "card" (schema-protocol:schema-issue-message (first issues))))))
+      (let ((issues (%oneof-issues class "card" "t" "voucher" "v" "points" 3)))
+        (ok (equal '(("voucher") ("points"))
+                   (and (listp issues) (mapcar #'schema-protocol:schema-issue-path issues)))
+            (format nil "~a: each extra member is an issue" syntax)))
+      (let ((o (make-instance class)))
+        (setf (slot-value o (%sym "CARD")) "t" (slot-value o (%sym "POINTS")) 1)
+        (ok (signals (schema-protocol:validate class o) 'schema-protocol:schema-validation-error)
+            (format nil "~a: validate checks instances too" syntax))))))
