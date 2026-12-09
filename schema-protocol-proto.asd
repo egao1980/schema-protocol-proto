@@ -1,5 +1,5 @@
 (defsystem "schema-protocol-proto"
-  :version "0.4.1"
+  :version "0.4.2"
   :description "Protocol Buffers .proto parse/emit for schema-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"

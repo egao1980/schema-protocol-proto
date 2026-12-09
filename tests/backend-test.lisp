@@ -324,3 +324,33 @@ message Pay { oneof pay { string card = 1; string voucher = 2; int32 points = 3;
         (setf (slot-value o (%sym "CARD")) "t" (slot-value o (%sym "POINTS")) 1)
         (ok (signals (schema-protocol:validate class o) 'schema-protocol:schema-validation-error)
             (format nil "~a: validate checks instances too" syntax))))))
+
+(defun %hash-keys (table)
+  (sort (loop for k being the hash-keys of table collect k) #'string<))
+
+(deftest oneof-presence-not-value
+  ;; #9: a member counts as set when present, even false / 0 / its default.
+  (let ((p3 (schema-protocol:parse-schema
+             "syntax = \"proto3\"; package oneofs.presence3;
+message Opt { oneof pick { bool flag = 1; int32 other = 2; string label = 3; } }"
+             :format :proto :message "Opt"))
+        (p2 (schema-protocol:parse-schema
+             "syntax = \"proto2\"; package oneofs.presence2;
+message Opt { oneof pick { int32 level = 1 [default = 7]; string label = 2; } }"
+             :format :proto :message "Opt")))
+    (ok (listp (%oneof-issues p3 "flag" nil "other" 1)) "false + other member: error")
+    (ok (eq :ok (%oneof-issues p3 "flag" nil)) "false alone: ok")
+    (ok (eq :ok (%oneof-issues p3 "other" 0)) "0 alone: ok")
+    (let ((issues (%oneof-issues p3 "other" 0 "label" "")))
+      (ok (and (listp issues) (= 1 (length issues))) "proto3 zero values: both members set"))
+    (ok (listp (%oneof-issues p3 "other" 0 "flag" t)) "proto3 int 0 + another: error")
+    (ok (listp (%oneof-issues p2 "level" 7 "label" "x")) "proto2 default value + another: error")
+    (ok (eq :ok (%oneof-issues p2 "level" 7)) "proto2 default value alone: ok")
+    (let ((o (schema-protocol:parse p3 (%oneof-table "flag" nil))))
+      (ok (equal '("flag") (%hash-keys (schema-protocol:dump o)))
+          "dump keeps the false member, drops absent ones"))
+    (ok (signals (schema-protocol:validate p3 (make-instance p3 :flag nil :other 1))
+          'schema-protocol:schema-validation-error)
+        "make-instance :flag nil counts as set")
+    (ok (not (slot-boundp (make-instance p2) (intern "LEVEL" (symbol-package (class-name p2)))))
+        "proto2 oneof member with [default] starts unbound")))

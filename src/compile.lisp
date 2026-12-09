@@ -31,13 +31,10 @@ as ((:message . full-name) (:enum . full-name) …) in declaration order.")
 schema-class), so schema emitters walking schema superclasses don't see it."))
 
 (defun %oneof-member-set-p (object slot)
-  "A member is set when its slot is bound to a non-NIL value other than its default."
-  (let ((name (closer-mop:slot-definition-name slot)))
-    (and (slot-boundp object name)
-         (let ((value (slot-value object name))
-               (init (closer-mop:slot-definition-initfunction slot)))
-           (and value
-                (not (and init (equal value (funcall init)))))))))
+  "A member is set when its slot is bound, whatever the value (false, 0, \"\"
+and its [default] count). Oneof member slots have no initform, so an absent
+member stays unbound; unset one with SLOT-MAKUNBOUND."
+  (slot-boundp object (closer-mop:slot-definition-name slot)))
 
 (defmethod schema-protocol:validate-object :after ((object proto-message))
   "Protobuf oneof rule: at most one member of each oneof is set. Each extra
@@ -341,7 +338,9 @@ the list of every class and enum symbol defined (imports included)."
                                   (when (getf field :oneof) (list :oneof (getf field :oneof)))
                                   (when (getf field :group) (list :group t))
                                   (when (getf field :options) (list :options (getf field :options))))))
-       (when default
+       ;; Oneof members get no initform: unbound = absent (see %ONEOF-MEMBER-SET-P).
+       ;; Their [default] stays in the :options annotation.
+       (when (and default (not (getf field :oneof)))
          (list :initform (%default-value default facts)
                :initfunction (let ((v (%default-value default facts))) (lambda () v))))))))
 
