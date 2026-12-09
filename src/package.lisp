@@ -24,7 +24,9 @@
            #:scalar-info
            #:proto-enum-info
            #:find-proto-class
-           #:find-proto-file))
+           #:find-proto-file
+           #:proto-lisp-name
+           #:proto-json-name))
 
 (defpackage #:schema-protocol-proto.messages
   (:use)
