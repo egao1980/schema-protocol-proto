@@ -25,6 +25,37 @@ as ((:message . full-name) (:enum . full-name) …) in declaration order.")
 (defvar *proto-classes* (make-hash-table :test #'equal)
   "Full proto name → schema class or enum symbol, for every parsed type.")
 
+(defclass proto-message ()
+  ()
+  (:documentation "Mixin on every class made from a .proto. A plain class (not a
+schema-class), so schema emitters walking schema superclasses don't see it."))
+
+(defun %oneof-member-set-p (object slot)
+  "A member is set when its slot is bound to a non-NIL value other than its default."
+  (let ((name (closer-mop:slot-definition-name slot)))
+    (and (slot-boundp object name)
+         (let ((value (slot-value object name))
+               (init (closer-mop:slot-definition-initfunction slot)))
+           (and value
+                (not (and init (equal value (funcall init)))))))))
+
+(defmethod schema-protocol:validate-object :after ((object proto-message))
+  "Protobuf oneof rule: at most one member of each oneof is set. Each extra
+member is an issue at its own field path, naming the oneof."
+  (let* ((class (class-of object))
+         (slots (schema-protocol:schema-slots class)))
+    (dolist (oneof (schema-protocol:schema-annotation class :proto :oneofs))
+      (let ((set (loop for slot in slots
+                       when (and (equal oneof (schema-protocol:slot-annotation slot :proto :oneof))
+                                 (%oneof-member-set-p object slot))
+                         collect (cons (schema-protocol:slot-wire-key slot class)
+                                       (slot-value object (closer-mop:slot-definition-name slot))))))
+        (loop for (key . value) in (rest set)
+              do (schema-protocol:schema-issue
+                  (list key)
+                  (format nil "oneof ~a allows one member: ~a is already set" oneof (car (first set)))
+                  :value value))))))
+
 (defun %lisp-case (name)
   "\"latLng_value\" → \"LAT-LNG-VALUE\"; \"HTTPServer\" → \"HTTP-SERVER\"."
   (with-output-to-string (s)
@@ -163,7 +194,7 @@ the list of every class and enum symbol defined (imports included)."
                      (:message
                       (closer-mop:ensure-class
                        sym :metaclass (find-class 'schema-protocol:schema-class)
-                           :direct-superclasses (list (find-class 'schema-protocol:schema-object))
+                           :direct-superclasses (list (find-class 'schema-protocol:schema-object) (find-class 'proto-message))
                            :direct-slots '())))
                    (setf (gethash full *proto-classes*) (if (eq kind :enum) sym (find-class sym)))
                    (push (if (eq kind :enum) sym (find-class sym)) defined))))))
@@ -252,7 +283,7 @@ the list of every class and enum symbol defined (imports included)."
                 collect (%field-slot field full file types package))))
     (closer-mop:ensure-class
      sym :metaclass (find-class 'schema-protocol:schema-class)
-         :direct-superclasses (list (find-class 'schema-protocol:schema-object))
+         :direct-superclasses (list (find-class 'schema-protocol:schema-object) (find-class 'proto-message))
          :direct-slots slots
          :extra :ignore
          :annotations

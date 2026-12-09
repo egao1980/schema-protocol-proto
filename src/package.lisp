@@ -26,7 +26,8 @@
            #:find-proto-class
            #:find-proto-file
            #:proto-lisp-name
-           #:proto-json-name))
+           #:proto-json-name
+           #:proto-message))
 
 (defpackage #:schema-protocol-proto.messages
   (:use)
