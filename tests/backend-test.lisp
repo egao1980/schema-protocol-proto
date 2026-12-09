@@ -194,11 +194,30 @@
                  when (and (symbolp e) (equal file (getf (proto-enum-info e) :file)))
                    collect (let ((info (proto-enum-info e)))
                              (list (getf info :full-name)
-                                   (mapcar (lambda (v) (list (first v) (second v))) (getf info :values)))))))))
+                                   (mapcar (lambda (v) (list (first v) (second v))) (getf info :values))))))
+          :extensions
+          (by-name
+           (loop for ext in (append (getf (find-proto-file file) :extends)
+                                    (loop for c in all
+                                          when (and (not (symbolp c))
+                                                    (equal file (schema-protocol:schema-annotation c :proto :file)))
+                                            append (schema-protocol:schema-annotation c :proto :extends)))
+                 append (loop for f in (getf ext :fields)
+                              collect (destructuring-bind (name number label kind ref &rest more) (%field-row f)
+                                        (declare (ignore name more))
+                                        (list (getf f :full-name) number label kind ref (getf ext :extendee))))))
+          :services
+          (loop for svc in (getf (find-proto-file file) :services)
+                collect (list (getf svc :full-name)
+                              (loop for m in (getf svc :methods)
+                                    collect (list (getf m :name) (getf m :input) (getf m :output)
+                                                  (getf m :input-stream) (getf m :output-stream))))))))
 
 (defun %gold-sorted (gold)
   (list :messages (sort (copy-list (getf gold :messages)) #'string< :key #'first)
-        :enums (sort (copy-list (getf gold :enums)) #'string< :key #'first)))
+        :enums (sort (copy-list (getf gold :enums)) #'string< :key #'first)
+        :extensions (sort (copy-list (getf gold :extensions)) #'string< :key #'first)
+        :services (getf gold :services)))
 
 (deftest matches-protoc
   (dolist (file '("geo.proto" "legacy.proto" "scope.proto" "options.proto"))
@@ -206,11 +225,11 @@
       (multiple-value-bind (main all) (%parse file)
         (declare (ignore main))
         (ok (equal gold (%ours all file)) (format nil "~a: parse = protoc" file))
-        (let ((text (emit-proto (remove-if (lambda (x)
-                                             (if (symbolp x)
-                                                 (not (equal file (getf (proto-enum-info x) :file)))
-                                                 (not (equal file (schema-protocol:schema-annotation x :proto :file)))))
-                                           all))))
+        (let ((text (emit-proto file)))
+          (let ((r (%protoc-ok-p text file)))
+            (if (eq r :skip)
+                (skip "protoc not installed")
+                (ok r (format nil "protoc accepts the emitted file ~a" file))))
           (multiple-value-bind (m2 all2)
               (schema-protocol:parse-schema text :format :proto :import-paths (%imp))
             (declare (ignore m2))
@@ -244,3 +263,17 @@
       (ok (equal rule (cdr (assoc "(rule)" (getf (%facts (schema-protocol:parse-schema text :format :proto :message "Guarded") "name") :options)
                                   :test #'string=)))
           "aggregate survives emit → parse"))))
+
+(deftest float-special-defaults
+  (%parse "legacy.proto")
+  (let ((o (make-instance (find-proto-class "legacy.Limits"))))
+    (ok (float-features:float-infinity-p (slot-value o (%sym "HI"))))
+    (ok (plusp (slot-value o (%sym "HI"))))
+    (ok (minusp (slot-value o (%sym "LO"))))
+    (ok (float-features:float-nan-p (slot-value o (%sym "UNKNOWN"))))
+    (ok (search "[default = -inf]" (emit-proto (find-proto-class "legacy.Limits"))))))
+
+(deftest extension-ranges
+  (let ((order (%parse "legacy.proto" :message "Order")))
+    (ok (equal '((((100 . :max)) nil))
+               (schema-protocol:schema-annotation order :proto :extension-ranges)))))

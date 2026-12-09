@@ -1,9 +1,9 @@
 (defsystem "schema-protocol-proto"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "Protocol Buffers .proto parse/emit for schema-protocol"
   :author "egao1980"
   :license "MIT"
-  :depends-on ((:version "schema-protocol" "0.3.1") "closer-mop" "uiop")
+  :depends-on ((:version "schema-protocol" "0.3.1") "closer-mop" "float-features" "uiop")
   :serial t
   :pathname "src"
   :components ((:file "package")

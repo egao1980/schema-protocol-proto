@@ -23,7 +23,8 @@
            #:proto-type-encode
            #:scalar-info
            #:proto-enum-info
-           #:find-proto-class))
+           #:find-proto-class
+           #:find-proto-file))
 
 (defpackage #:schema-protocol-proto.messages
   (:use)

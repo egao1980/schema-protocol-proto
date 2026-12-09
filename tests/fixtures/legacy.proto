@@ -15,3 +15,9 @@ message Order {
   enum Status { STATUS_OPEN = 1; STATUS_SHIPPED = 2; }
 }
 extend Order { optional int32 promo = 100; }
+
+message Limits {
+  optional double hi = 1 [default = inf];
+  optional double lo = 2 [default = -inf];
+  optional float unknown = 3 [default = nan];
+}

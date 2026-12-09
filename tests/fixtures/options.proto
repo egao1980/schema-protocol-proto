@@ -24,3 +24,15 @@ message Guarded {
   int32 n = 2 [(rule).expr = "n >= 0", deprecated = true];
   double ratio = 3 [(rule) = { expr: "inf" }];
 }
+
+message Holder {
+  extend google.protobuf.FieldOptions { repeated int32 tags = 50002; }
+}
+
+service Guard {
+  option deprecated = true;
+  rpc Check (Guarded) returns (Rule);
+  rpc Watch (stream Guarded) returns (stream opts.Rule) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
