@@ -14,7 +14,7 @@ Protocol Buffers `.proto` parse and emit for [schema-protocol](https://github.co
 ```
 
 - **Reads** proto2, proto3 (edition files parse too): package, import (public/weak), options, messages, nested types, enums (`allow_alias`, negatives), `oneof`, `map<K,V>`, `optional`/`required`/`repeated`, proto2 groups and defaults, reserved, `extensions` ranges, `extend` blocks, services.
-- **Names:** `geo.v1.LatLng` → class `GEO.V1.LAT-LNG`, field `lat_e7` → slot/accessor `LAT-E7`, enum value `COLOR_RED` → `:COLOR-RED` (the proto name is an alias). Symbols go to `*proto-package*` or `:package`.
+- **Names:** `geo.v1.LatLng` → class `GEO.V1.LAT-LNG`, field `lat_e7` → slot/accessor `LAT-E7`, enum value `COLOR_RED` → `:COLOR-RED` (the proto name is an alias). Symbols go to `*proto-package*` or `:package`. `proto-lisp-name` and `proto-json-name` give these names (and protoc's default json_name) for other code.
 - **Protobuf facts** sit in `:proto` annotations (schema-protocol 0.3), so the shape stays plain:
   - slot: `(:name "deltas" :number 2 :label :repeated :scalar "sint32" :type :i32 :encoding :zigzag :packed t)`, plus `:message` / `:enum` / `:well-known` / `:map` / `:oneof` / `:group` / `:options`.
   - class: `(:full-name "geo.v1.Place" :package "geo.v1" :syntax "proto3" :file "geo.proto" :reserved … :options … :file-options …)`.
@@ -23,7 +23,7 @@ Protocol Buffers `.proto` parse and emit for [schema-protocol](https://github.co
 - **Custom types** (like `register-yaml-tag` in yaml-protocol): `(register-proto-type "acme.Money" :lisp-type 'rational :file "acme/money.proto" :decode … :encode …)`. Well-known `google.protobuf.*` types come registered (shapes only; codecs live on the protobuf side). Their imports need no file on disk.
 - **Names resolve as protoc resolves them** (`DescriptorBuilder::LookupSymbol`): innermost scope first, and a compound name commits to the first scope that has its head. Emit writes the shortest name that resolves back to the same type from the field's scope.
 - **Option values:** numbers, strings, `:true` / `:false`, `:inf` / `:-inf` / `:nan`, `(:ident "CODE_SIZE")` for enum-style names, and text-format aggregates `(:message ("expr" . "x") ("codes" :list 1 2) ("nested" :message …))`. All are written back as read.
-- **Files:** `(find-proto-file "geo.proto")` → `(:package :syntax :imports :options :messages :enums :extends :services)`. Extends nested in a message are in its class annotation `:extends`. Extension fields carry the slot facts plus `:full-name`; extendees not read (such as `google.protobuf.FieldOptions`) keep their written name. Group extensions are not supported.
+- **Files:** `(find-proto-file "geo.proto")` → `(:package :syntax :imports :options :messages :enums :types :extends :services)`; `:types` lists every message and enum, nested ones too. Extends nested in a message are in its class annotation `:extends`. Extension fields carry the slot facts plus `:full-name`; extendees not read (such as `google.protobuf.FieldOptions`) keep their written name. Group extensions are not supported.
 - **Emit** from parsed classes keeps numbers, labels, options. `(emit-proto "geo.proto")` writes a whole parsed file back: imports as written (`public` / `weak`), options, types, extends, services. Plain `defschema` classes emit too: numbers by slot order, scalars from slot types.
 - Errors: `proto-schema-error` (a `schema-error`) with file, line, column.
 

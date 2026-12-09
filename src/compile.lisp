@@ -18,7 +18,9 @@
 
 (defvar *proto-files* (make-hash-table :test #'equal)
   "File name → (:name :package :syntax :edition :imports :options :messages :enums
-:extends :services) for every parsed file. Messages / enums are full names.")
+:types :extends :services) for every parsed file. Messages / enums are the
+top-level full names; :TYPES is every message and enum, nested ones included,
+as ((:message . full-name) (:enum . full-name) …) in declaration order.")
 
 (defvar *proto-classes* (make-hash-table :test #'equal)
   "Full proto name → schema class or enum symbol, for every parsed type.")
@@ -180,6 +182,11 @@ the list of every class and enum symbol defined (imports included)."
                       :options (getf file :options)
                       :messages (mapcar (lambda (m) (%join pkg (getf m :name))) (getf file :messages))
                       :enums (mapcar (lambda (e) (%join pkg (getf e :name))) (getf file :enums))
+                      :types (let ((all '()))
+                               (%walk file (lambda (kind full node parent)
+                                             (declare (ignore node parent))
+                                             (push (cons kind full) all)))
+                               (nreverse all))
                       :extends (%resolve-extends (getf file :extends) pkg file types package)
                       :services (mapcar (lambda (svc) (%resolve-service svc pkg types))
                                         (getf file :services)))))))
@@ -367,3 +374,19 @@ Field facts are as in slot annotations, plus :full-name."
                                        :input (ref (getf m :input)) :input-stream (getf m :input-stream)
                                        :output (ref (getf m :output)) :output-stream (getf m :output-stream)
                                        :options (getf m :options))))))
+
+(defun proto-lisp-name (name)
+  "Proto NAME (\"latLng_value\", \"geo.v1.HTTPServer\") in Lisp case, the
+way this backend names classes, slots and enum values: \"LAT-LNG-VALUE\",
+\"GEO.V1.HTTP-SERVER\"."
+  (format nil "~{~a~^.~}" (mapcar #'%lisp-case (%split-dots name))))
+
+(defun proto-json-name (field-name)
+  "protoc's default json_name for FIELD-NAME: underscores dropped, the letter
+after each one upcased (\"lat_e7\" → \"latE7\")."
+  (with-output-to-string (s)
+    (let ((up nil))
+      (loop for c across field-name
+            do (cond ((char= c #\_) (setf up t))
+                     (up (write-char (char-upcase c) s) (setf up nil))
+                     (t (write-char c s)))))))

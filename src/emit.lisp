@@ -350,7 +350,8 @@ extend blocks, services."
 
 (defun find-proto-file (name)
   "Facts of parsed file NAME: (:name :package :syntax :edition :imports
-:options :messages :enums :extends :services)."
+:options :messages :enums :types :extends :services). :TYPES lists every
+message and enum, nested ones too: ((:message . \"geo.v1.Place\") …)."
   (values (gethash name *proto-files*)))
 
 (defun %emit-file (name)

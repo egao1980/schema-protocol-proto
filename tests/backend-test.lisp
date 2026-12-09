@@ -277,3 +277,12 @@
   (let ((order (%parse "legacy.proto" :message "Order")))
     (ok (equal '((((100 . :max)) nil))
                (schema-protocol:schema-annotation order :proto :extension-ranges)))))
+
+(deftest file-types-and-names
+  (%parse "geo.proto")
+  (ok (equal '((:enum . "geo.v1.Color") (:message . "geo.v1.Place") (:message . "geo.v1.Place.LatLng"))
+             (getf (find-proto-file "geo.proto") :types)))
+  (ok (equal "GEO.V1.HTTP-SERVER" (proto-lisp-name "geo.v1.HTTPServer")))
+  (ok (equal "LAT-LNG-VALUE" (proto-lisp-name "latLng_value")))
+  (ok (equal "latE7" (proto-json-name "lat_e7")))
+  (ok (equal "regionId" (proto-json-name "region_id"))))
