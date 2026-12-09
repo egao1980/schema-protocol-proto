@@ -1,0 +1,47 @@
+// Geo sample: proto3 features.
+syntax = "proto3";
+
+package geo.v1;
+
+import "google/protobuf/timestamp.proto";
+import "common.proto";
+
+option java_package = "com.example.geo";
+option optimize_for = SPEED;
+
+/* A located thing. */
+message Place {
+  reserved 9, 12 to 14, "old_name";
+  string name = 1;
+  repeated sint32 deltas = 2;
+  repeated double weights = 3 [packed = false];
+  Color color = 4;
+  LatLng where = 5;
+  map<string, LatLng> aliases = 6;
+  oneof kind {
+    string city = 7;
+    int64 region_id = 8 [json_name = "regionId", deprecated = true];
+  }
+  google.protobuf.Timestamp seen = 10;
+  bytes blob = 11;
+  optional uint32 rank = 15;
+  common.Tag tag = 16;
+  repeated Color palette = 17;
+
+  message LatLng {
+    fixed32 lat_e7 = 1;
+    sfixed64 lng_e7 = 2;
+  }
+}
+
+enum Color {
+  option allow_alias = true;
+  COLOR_UNSPECIFIED = 0;
+  COLOR_RED = 1;
+  COLOR_CRIMSON = 1;
+  COLOR_NEG = -2;
+}
+
+service Places {
+  rpc Get (Place) returns (Place) { option deprecated = true; }
+}

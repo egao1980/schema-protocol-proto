@@ -1,0 +1,17 @@
+syntax = "proto2";
+package legacy;
+
+message Order {
+  required int32 id = 1;
+  optional string note = 2 [default = "n/a\t\"x\""];
+  optional double price = 3 [default = 1.5];
+  optional Status status = 4 [default = STATUS_OPEN];
+  repeated int32 codes = 5;
+  repeated int32 packed_codes = 6 [packed = true];
+  optional group Extra = 7 {
+    optional bool gift = 1 [default = true];
+  }
+  extensions 100 to max;
+  enum Status { STATUS_OPEN = 1; STATUS_SHIPPED = 2; }
+}
+extend Order { optional int32 promo = 100; }
