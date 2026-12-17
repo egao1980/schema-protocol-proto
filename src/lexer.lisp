@@ -19,6 +19,21 @@
                      (schema-protocol:schema-error-message c))))
   (:documentation "A .proto document that does not parse or resolve."))
 
+(define-condition proto-limit-error (proto-schema-error)
+  ((limit :initarg :limit :reader proto-limit-error-limit :initform nil
+          :documentation "Which limit: :MAX-DEPTH.")
+   (value :initarg :value :reader proto-limit-error-value :initform nil
+          :documentation "The limit in force."))
+  (:documentation "A .proto document over a limit (see *PROTO-MAX-DEPTH*). A
+PROTO-SCHEMA-ERROR. Signalled with a USE-VALUE restart: the value stands in
+for the block over the limit (NIL drops a nested message) and parsing goes
+on after it."))
+
+(defvar *proto-max-depth* 100
+  "Deepest nesting of messages, groups and option aggregates PARSE-PROTO
+accepts, or NIL for no limit. Past it PARSE-PROTO signals PROTO-LIMIT-ERROR.
+The default, 100, is protobuf's own recursion limit (TextFormat, CodedInputStream).")
+
 (defvar *proto-package* (find-package '#:schema-protocol-proto.messages)
   "Package for symbols made from .proto names.")
 
@@ -150,10 +165,38 @@
       (nreverse out))))
 
 (defun %parse-float (digits line column)
-  (let ((*read-default-float-format* 'double-float))
-    (handler-case
-        (let ((v (let ((*read-eval* nil))
-                   (read-from-string
-                    (if (char= (char digits 0) #\.) (concatenate 'string "0" digits) digits)))))
-          (coerce v 'double-float))
-      (error () (%proto-error line column "bad float ~a" digits)))))
+  "DIGITS (a float literal the lexer accepted: [int][.frac][e[+-]exp]) →
+the nearest double-float, computed from the exact decimal value; no Lisp
+reader. Past the double range: PROTO-SCHEMA-ERROR; below it: 0d0."
+  (let* ((epos (position-if (lambda (c) (char-equal c #\e)) digits))
+         (mantissa (subseq digits 0 (or epos (length digits))))
+         (dot (position #\. mantissa))
+         (frac (if dot (subseq mantissa (1+ dot)) ""))
+         (all (concatenate 'string (subseq mantissa 0 (or dot (length mantissa))) frac))
+         (exp (if epos (parse-integer digits :start (1+ epos)) 0))
+         (first (position #\0 all :test-not #'char=)))
+    (if (null first)
+        0d0
+        ;; value = SIG * 10^SCALE, SIG without leading or trailing zeros
+        (let* ((last (position #\0 all :test-not #'char= :from-end t))
+               (sig (subseq all first (1+ last)))
+               (scale (+ exp (- (length frac)) (- (length all) (1+ last))))
+               (lead (+ scale (length sig) -1)))
+          (cond
+            ((> lead 308) (%proto-error line column "float out of range ~a" digits))
+            ((< lead -400) 0d0)
+            (t
+             ;; 800 digits decide the rounding; a nonzero tail only as a sticky 1
+             (when (> (length sig) 800)
+               (let ((tail-nonzero (find #\0 sig :start 800 :test-not #'char=)))
+                 (incf scale (- (length sig) 800 (if tail-nonzero 1 0)))
+                 (setf sig (if tail-nonzero
+                               (concatenate 'string (subseq sig 0 800) "1")
+                               (subseq sig 0 800)))))
+             (let ((v (handler-case
+                          (float-features:with-float-traps-masked (:underflow :inexact)
+                            (coerce (* (parse-integer sig) (expt 10 scale)) 'double-float))
+                        (arithmetic-error () nil))))
+               (if (or (null v) (float-features:float-infinity-p v))
+                   (%proto-error line column "float out of range ~a" digits)
+                   v))))))))

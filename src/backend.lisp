@@ -15,8 +15,10 @@
 
 (defmethod schema-protocol:backend-parse-schema ((backend proto-backend) source
                                                  &key import-paths package message
+                                                   (max-depth *proto-max-depth*)
                                                  &allow-other-keys)
-  "SOURCE: .proto text, or a pathname (its directory joins IMPORT-PATHS)."
+  "SOURCE: .proto text, or a pathname (its directory joins IMPORT-PATHS).
+Imports are relative names under IMPORT-PATHS only. MAX-DEPTH: see PARSE-PROTO."
   (declare (ignore backend))
   (let ((package (if package (find-package package) *proto-package*)))
     (etypecase source
@@ -25,9 +27,10 @@
                       :name (file-namestring source)
                       :import-paths (append import-paths
                                             (list (uiop:pathname-directory-pathname source)))
-                      :package package :message message))
+                      :package package :message message :max-depth max-depth))
       (string
-       (compile-proto source :import-paths import-paths :package package :message message)))))
+       (compile-proto source :import-paths import-paths :package package :message message
+                             :max-depth max-depth)))))
 
 (defmethod schema-protocol:backend-emit-schema ((backend proto-backend) schema
                                                 &rest keys &key &allow-other-keys)

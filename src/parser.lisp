@@ -14,6 +14,10 @@
 
 (defvar *tokens*)
 
+(defvar *max-depth* nil "The MAX-DEPTH of the PARSE-PROTO call.")
+
+(defvar *depth* 0 "Messages, groups and aggregates open around the current token.")
+
 (defun %tok () (first *tokens*))
 (defun %kind () (first (%tok)))
 (defun %val () (second (%tok)))
@@ -40,6 +44,14 @@
 (defun %ident ()
   (unless (eq (%kind) :ident) (%fail "expected a name, got ~a" (%describe)))
   (second (%advance)))
+
+(defun %label ()
+  "optional / required / repeated → the keyword (nothing interned)."
+  (let ((word (%ident)))
+    (cond ((string= word "optional") :optional)
+          ((string= word "required") :required)
+          ((string= word "repeated") :repeated)
+          (t (%fail "expected a field label, got ~s" word)))))
 
 (defun %string-lit ()
   "One string, or adjacent strings joined."
@@ -90,6 +102,9 @@ aggregate (:message (\"field\" . value) …)."
 ;;; A repeated field written twice stays two entries, in order.
 
 (defun %aggregate (open close)
+  (%nested open close (lambda () (%aggregate-block open close))))
+
+(defun %aggregate-block (open close)
   (%expect-sym open)
   (let ((fields '()))
     (loop until (%sym-p close)
@@ -152,6 +167,30 @@ aggregate (:message (\"field\" . value) …)."
                    ((%sym-p open) (incf depth))
                    ((%sym-p close) (decf depth)))
              (%advance))))
+
+(defun %nested (open close thunk)
+  "THUNK one nesting level deeper. Past *MAX-DEPTH* signal PROTO-LIMIT-ERROR
+at the OPEN token, with a USE-VALUE restart that skips the block up to its
+matching CLOSE and returns the value in its place."
+  (let ((depth (1+ *depth*)))
+    (if (and *max-depth* (> depth *max-depth*))
+        (restart-case
+            (destructuring-bind (kind value line col) (%tok)
+              (declare (ignore kind value))
+              (error 'proto-limit-error
+                     :line line :column col :file *proto-file*
+                     :limit :max-depth :value *max-depth*
+                     :message (format nil "nesting deeper than max-depth ~d" *max-depth*)))
+          (use-value (value)
+            :report "Skip the block over the limit and use a value in its place."
+            :interactive (lambda ()
+                           (format *query-io* "Value (read with CL:READ): ")
+                           (force-output *query-io*)
+                           (list (read *query-io*)))
+            (%skip-balanced open close)
+            value))
+        (let ((*depth* depth))
+          (funcall thunk)))))
 
 (defun %option-name ()
   (with-output-to-string (s)
@@ -259,6 +298,11 @@ identifiers). One statement holds one kind, as protoc requires."
     (list :name name :values (nreverse values) :reserved reserved :options (nreverse options))))
 
 (defun %message-body (name)
+  "{ … } of message NAME, one level deeper (see %NESTED). NIL when a
+USE-VALUE restart dropped it."
+  (%nested #\{ #\} (lambda () (%message-block name))))
+
+(defun %message-block (name)
   (%expect-sym #\{)
   (let ((fields '()) (messages '()) (enums '()) (oneofs '()) (reserved '()) (options '())
         (extends '()) (extension-ranges '()))
@@ -271,7 +315,7 @@ identifiers). One statement holds one kind, as protoc requires."
                  ((%sym-p #\;) (%advance))
                  ((%word-p "option") (%advance) (push (%option-statement) options))
                  ((%word-p "message") (%advance)
-                  (let ((n (%ident))) (push (%message-body n) messages)))
+                  (let ((m (%message-body (%ident)))) (when m (push m messages))))
                  ((%word-p "enum") (%advance)
                   (let ((n (%ident))) (push (%enum-body n) enums)))
                  ((%word-p "reserved") (%advance)
@@ -296,7 +340,7 @@ identifiers). One statement holds one kind, as protoc requires."
                        (eql (second (second *tokens*)) #\<))
                   (%advance) (push (%map-field) fields))
                  ((or (%word-p "optional") (%word-p "required") (%word-p "repeated"))
-                  (let ((label (intern (string-upcase (%ident)) :keyword)))
+                  (let ((label (%label)))
                     (multiple-value-call #'add-field (%field label))))
                  (t (multiple-value-call #'add-field (%field nil))))))
     (%advance)
@@ -314,7 +358,7 @@ identifiers). One statement holds one kind, as protoc requires."
                ((eq (%kind) :eof) (%fail "unterminated extend ~a" extendee))
                ((%sym-p #\;) (%advance))
                (t (let ((label (when (or (%word-p "optional") (%word-p "required") (%word-p "repeated"))
-                                 (intern (string-upcase (%ident)) :keyword))))
+                                 (%label))))
                     (when (%word-p "group")
                       (%fail "group extensions are not supported"))
                     (push (%field label) fields)))))
@@ -363,9 +407,14 @@ identifiers). One statement holds one kind, as protoc requires."
     (%advance)
     (list :name name :options (nreverse options) :methods (nreverse methods))))
 
-(defun parse-proto (text)
-  "TEXT (a .proto document) → the file plist (see above)."
-  (let ((*tokens* (tokenize text))
+(defun parse-proto (text &key (max-depth *proto-max-depth*))
+  "TEXT (a .proto document) → the file plist (see above). Messages, groups
+and option aggregates nested deeper than MAX-DEPTH (default
+*PROTO-MAX-DEPTH*, 100; NIL: no limit) signal PROTO-LIMIT-ERROR. Nothing
+is read with the Lisp reader and nothing from TEXT is interned."
+  (let ((*tokens* (progn (check-type max-depth (or null (integer 0))) (tokenize text)))
+        (*max-depth* max-depth)
+        (*depth* 0)
         (syntax nil) (edition nil) (package nil) (imports '()) (options '())
         (messages '()) (enums '()) (extends '()) (services '()))
     (when (%word-p "syntax")
@@ -387,7 +436,7 @@ identifiers). One statement holds one kind, as protoc requires."
                 (setf package (%ident)) (%expect-sym #\;))
                ((%word-p "option") (%advance) (push (%option-statement) options))
                ((%word-p "message") (%advance)
-                (let ((n (%ident))) (push (%message-body n) messages)))
+                (let ((m (%message-body (%ident)))) (when m (push m messages))))
                ((%word-p "enum") (%advance)
                 (let ((n (%ident))) (push (%enum-body n) enums)))
                ((%word-p "extend") (%advance) (push (%extend-body) extends))
