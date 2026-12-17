@@ -1,5 +1,5 @@
 (defsystem "schema-protocol-proto"
-  :version "0.4.2"
+  :version "0.5.0"
   :description "Protocol Buffers .proto parse/emit for schema-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -20,7 +20,8 @@
   :pathname "tests"
   :serial t
   :components ((:file "package")
-               (:file "backend-test"))
+               (:file "backend-test")
+               (:file "hardening-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

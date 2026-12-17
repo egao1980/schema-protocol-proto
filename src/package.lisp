@@ -27,7 +27,12 @@
            #:find-proto-file
            #:proto-lisp-name
            #:proto-json-name
-           #:proto-message))
+           #:proto-message
+           #:proto-limit-error
+           #:proto-limit-error-limit
+           #:proto-limit-error-value
+           #:*proto-max-depth*
+           #:proto-default-value))
 
 (defpackage #:schema-protocol-proto.messages
   (:use)

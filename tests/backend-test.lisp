@@ -29,7 +29,7 @@
                 (closer-mop:class-slots (schema-protocol:finalize-schema class)))))
 
 (deftest registered
-  (ok (eq *proto-backend* (schema-protocol::%schema-backend-for :proto))))
+  (ok (eq *proto-backend* (schema-protocol:find-schema-backend :proto))))
 
 (deftest lexer
   (ok (equal '((:ident "a.b") (:symbol #\=) (:int 26) (:int 8) (:symbol #\-) (:float 1.5d0)

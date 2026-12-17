@@ -124,21 +124,55 @@ further out); a simple one skips matches that are not types."
 
 ;;; Imports ----------------------------------------------------------------
 
-(defun %find-import (path import-paths)
-  (loop for dir in import-paths
-        for candidate = (merge-pathnames path (uiop:ensure-directory-pathname dir))
-        when (probe-file candidate) return candidate))
+(defun %split-on (char string)
+  (loop with start = 0
+        for pos = (position char string :start start)
+        collect (subseq string start pos)
+        while pos do (setf start (1+ pos))))
 
-(defun %load-files (text name import-paths)
+(defun %import-pathname (path)
+  "Relative pathname of import string PATH, built from its parts, or NIL
+when PATH is not plain names joined by / (protoc refuses the same): no
+leading /, no empty, . or .. part, no ~, wildcard, device, backslash or
+control character."
+  (let ((parts (%split-on #\/ path)))
+    (when (every (lambda (part)
+                   (and (plusp (length part))
+                        (not (member part '("." "..") :test #'string=))
+                        (every (lambda (c) (and (graphic-char-p c) (not (find c "\\*?[]{}~:;"))))
+                               part)))
+                 parts)
+      (let* ((file (car (last parts)))
+             (dot (position #\. file :from-end t))
+             (dot (and dot (plusp dot) dot)))
+        (make-pathname :directory (cons :relative (butlast parts))
+                       :name (if dot (subseq file 0 dot) file)
+                       :type (and dot (subseq file (1+ dot)))
+                       :version nil)))))
+
+(defun %find-import (path import-paths)
+  "The file of import PATH under one of IMPORT-PATHS, or NIL. A PATH that is
+not a plain relative name (see %IMPORT-PATHNAME) is a PROTO-SCHEMA-ERROR,
+and no file is opened for it."
+  (let ((relative (%import-pathname path)))
+    (unless relative
+      (%proto-error nil nil "import ~s: only a relative path of plain names is allowed (no leading /, ., .., ~~ or wildcards)" path))
+    (loop for dir in import-paths
+          for base = (uiop:ensure-directory-pathname dir)
+          for candidate = (merge-pathnames relative base)
+          when (and (uiop:subpathp candidate base) (probe-file candidate))
+            return candidate)))
+
+(defun %load-files (text name import-paths &optional (max-depth *proto-max-depth*))
   "Parse TEXT and its imports, depth first. → list of (name . file-plist), main last."
   (let ((seen (make-hash-table :test #'equal)) (out '()))
     (labels ((visit (text name)
                (setf (gethash name seen) t)
-               (let ((file (let ((*proto-file* name)) (parse-proto text))))
+               (let ((file (let ((*proto-file* name)) (parse-proto text :max-depth max-depth))))
                  (dolist (imp (getf file :imports))
                    (let ((path (car imp)))
                      (unless (gethash path seen)
-                       (let ((found (%find-import path import-paths)))
+                       (let ((found (let ((*proto-file* name)) (%find-import path import-paths))))
                          (cond
                            (found (visit (uiop:read-file-string found) path))
                            ((eq (cdr imp) :weak))
@@ -151,15 +185,11 @@ further out); a simple one skips matches that are not types."
 
 ;;; Compile ----------------------------------------------------------------
 
-(defun compile-proto (text &key (name "<string>") import-paths (package *proto-package*) message)
-  "TEXT (.proto source) → the schema class of MESSAGE (a simple or full name;
-default the first top-level message of the main file), and as second value
-the list of every class and enum symbol defined (imports included)."
-  (let* ((files (%load-files text name import-paths))
-         (types (make-hash-table :test #'equal))
-         (defined '()))
-    ;; pass 1: names, shells, enums. Packages and registered custom types
-    ;; join the lookup table so names resolve as protoc resolves them.
+(defun %type-table (files)
+  "Full name → :message / :enum / :package / :custom for FILES and the
+registered custom types, as protoc resolves names. A type defined twice is
+a PROTO-SCHEMA-ERROR."
+  (let ((types (make-hash-table :test #'equal)))
     (flet ((add-packages (name)
              (let ((parts (%split-dots name)))
                (loop for i from 1 to (length parts)
@@ -175,59 +205,94 @@ the list of every class and enum symbol defined (imports included)."
         (let ((pkg (getf (cdr entry) :package)))
           (when pkg (add-packages pkg)))))
     (dolist (entry files)
-      (%walk (cdr entry)
-             (lambda (kind full node parent)
-               (declare (ignore node parent))
-               (when (member (gethash full types) '(:message :enum))
-                 (%proto-error nil nil "~a defined twice" full))
-               (setf (gethash full types) kind))))
-    (dolist (entry files)
-      (let ((file (cdr entry)))
-        (%walk file
+      (let ((*proto-file* (car entry)))
+        (%walk (cdr entry)
                (lambda (kind full node parent)
-                 (let ((sym (%type-symbol full package)))
-                   (ecase kind
-                     (:enum (%define-enum sym full node parent file (car entry)))
-                     (:message
-                      (closer-mop:ensure-class
-                       sym :metaclass (find-class 'schema-protocol:schema-class)
-                           :direct-superclasses (list (find-class 'schema-protocol:schema-object) (find-class 'proto-message))
-                           :direct-slots '())))
-                   (setf (gethash full *proto-classes*) (if (eq kind :enum) sym (find-class sym)))
-                   (push (if (eq kind :enum) sym (find-class sym)) defined))))))
-    ;; pass 2: slots
+                 (declare (ignore node parent))
+                 (when (member (gethash full types) '(:message :enum))
+                   (%proto-error nil nil "~a defined twice" full))
+                 (setf (gethash full types) kind)))))
+    types))
+
+(defun %file-record (file file-name types package)
+  "The *PROTO-FILES* entry of parsed FILE (see FIND-PROTO-FILE)."
+  (let ((pkg (getf file :package)))
+    (list :name file-name :package pkg :syntax (getf file :syntax)
+          :edition (getf file :edition) :imports (getf file :imports)
+          :options (getf file :options)
+          :messages (mapcar (lambda (m) (%join pkg (getf m :name))) (getf file :messages))
+          :enums (mapcar (lambda (e) (%join pkg (getf e :name))) (getf file :enums))
+          :types (let ((all '()))
+                   (%walk file (lambda (kind full node parent)
+                                 (declare (ignore node parent))
+                                 (push (cons kind full) all)))
+                   (nreverse all))
+          :extends (%resolve-extends (getf file :extends) pkg file types package)
+          :services (mapcar (lambda (svc) (%resolve-service svc pkg types))
+                            (getf file :services)))))
+
+(defun %pick-message (files message types)
+  "Full name of the type COMPILE-PROTO returns: MESSAGE (simple or full) or
+the main file's first top-level message; NIL when it has none. MESSAGE
+found neither in FILES nor among earlier parses is a PROTO-SCHEMA-ERROR."
+  (let* ((main (cdr (car (last files))))
+         (pkg (getf main :package)))
+    (cond
+      (message
+       (or (find-if (lambda (full)
+                      (or (member (gethash full types) '(:message :enum))
+                          (gethash full *proto-classes*)))
+                    (list message (%join pkg message)))
+           (%proto-error nil nil "no message ~s" message)))
+      ((getf main :messages)
+       (%join pkg (getf (first (getf main :messages)) :name))))))
+
+(defun compile-proto (text &key (name "<string>") import-paths (package *proto-package*) message
+                             (max-depth *proto-max-depth*))
+  "TEXT (.proto source) → the schema class of MESSAGE (a simple or full name;
+default the first top-level message of the main file), and as second value
+the list of every class and enum symbol defined (imports included).
+Everything is parsed, resolved and checked first: a PROTO-SCHEMA-ERROR
+leaves classes, enums and parsed-file records as they were. MAX-DEPTH: see
+PARSE-PROTO."
+  (let* ((files (%load-files text name import-paths max-depth))
+         (types (%type-table files))
+         (enums '()) (messages '()) (records '()) (order '()))
+    ;; resolve: everything that can fail, nothing defined yet
     (dolist (entry files)
       (let ((file (cdr entry)) (*proto-file* (car entry)))
         (%walk file
                (lambda (kind full node parent)
-                 (when (eq kind :message)
-                   (%define-message (%type-symbol full package) full node parent file
-                                    (car entry) types package))))
-        (let ((pkg (getf file :package)))
-          (setf (gethash (car entry) *proto-files*)
-                (list :name (car entry) :package pkg :syntax (getf file :syntax)
-                      :edition (getf file :edition) :imports (getf file :imports)
-                      :options (getf file :options)
-                      :messages (mapcar (lambda (m) (%join pkg (getf m :name))) (getf file :messages))
-                      :enums (mapcar (lambda (e) (%join pkg (getf e :name))) (getf file :enums))
-                      :types (let ((all '()))
-                               (%walk file (lambda (kind full node parent)
-                                             (declare (ignore node parent))
-                                             (push (cons kind full) all)))
-                               (nreverse all))
-                      :extends (%resolve-extends (getf file :extends) pkg file types package)
-                      :services (mapcar (lambda (svc) (%resolve-service svc pkg types))
-                                        (getf file :services)))))))
-    (let* ((main (cdr (car (last files))))
-           (pick (cond
-                   (message
-                    (or (gethash message *proto-classes*)
-                        (gethash (%join (getf main :package) message) *proto-classes*)
-                        (%proto-error nil nil "no message ~s" message)))
-                   ((getf main :messages)
-                    (gethash (%join (getf main :package) (getf (first (getf main :messages)) :name))
-                             *proto-classes*)))))
-      (values pick (nreverse defined)))))
+                 (let ((sym (%type-symbol full package)))
+                   (push (cons kind sym) order)
+                   (ecase kind
+                     (:enum (push (list sym full node parent file (car entry)) enums))
+                     (:message
+                      (push (list sym full (%message-spec full node parent file (car entry)
+                                                          types package))
+                            messages))))))
+        (push (cons (car entry) (%file-record file (car entry) types package)) records)))
+    (let ((pick (%pick-message files message types)))
+      ;; define: enums, new classes as shells (slot types may name them),
+      ;; then every class once with its real slots
+      (dolist (e (reverse enums))
+        (apply #'%define-enum e)
+        (setf (gethash (second e) *proto-classes*) (first e)))
+      (loop for (sym) in messages
+            unless (find-class sym nil)
+              do (closer-mop:ensure-class
+                  sym :metaclass (find-class 'schema-protocol:schema-class)
+                  :direct-superclasses (list (find-class 'schema-protocol:schema-object)
+                                             (find-class 'proto-message))
+                  :direct-slots '()))
+      (loop for (sym full spec) in (reverse messages)
+            do (apply #'closer-mop:ensure-class sym spec)
+               (setf (gethash full *proto-classes*) (find-class sym)))
+      (loop for (file-name . record) in (reverse records)
+            do (setf (gethash file-name *proto-files*) record))
+      (values (and pick (gethash pick *proto-classes*))
+              (loop for (kind . sym) in (reverse order)
+                    collect (if (eq kind :enum) sym (find-class sym)))))))
 
 (defun %define-enum (sym full node parent file file-name)
   (schema-protocol:register-enum
@@ -274,24 +339,25 @@ the list of every class and enum symbol defined (imports included)."
                      (list :well-known (cdr hit) :encoding :bytes)))
             (t (%proto-error nil nil "unknown type ~s in ~a" ref scope)))))))
 
-(defun %define-message (sym full node parent file file-name types package)
+(defun %message-spec (full node parent file file-name types package)
+  "CLOSER-MOP:ENSURE-CLASS arguments (after the name) for message NODE.
+Resolves every field type; defines nothing."
   (let ((slots
           (loop for field in (getf node :fields)
                 collect (%field-slot field full file types package))))
-    (closer-mop:ensure-class
-     sym :metaclass (find-class 'schema-protocol:schema-class)
-         :direct-superclasses (list (find-class 'schema-protocol:schema-object) (find-class 'proto-message))
-         :direct-slots slots
-         :extra :ignore
-         :annotations
-         (list :proto (list :full-name full :name (getf node :name) :parent parent
-                            :package (getf file :package) :syntax (getf file :syntax)
-                            :edition (getf file :edition) :file file-name
-                            :file-options (getf file :options)
-                            :extends (%resolve-extends (getf node :extends) full file types package)
-                            :oneofs (getf node :oneofs) :reserved (getf node :reserved)
-                            :extension-ranges (getf node :extension-ranges)
-                            :options (getf node :options))))))
+    (list :metaclass (find-class 'schema-protocol:schema-class)
+          :direct-superclasses (list (find-class 'schema-protocol:schema-object) (find-class 'proto-message))
+          :direct-slots slots
+          :extra :ignore
+          :annotations
+          (list :proto (list :full-name full :name (getf node :name) :parent parent
+                             :package (getf file :package) :syntax (getf file :syntax)
+                             :edition (getf file :edition) :file file-name
+                             :file-options (getf file :options)
+                             :extends (%resolve-extends (getf node :extends) full file types package)
+                             :oneofs (getf node :oneofs) :reserved (getf node :reserved)
+                             :extension-ranges (getf node :extension-ranges)
+                             :options (getf node :options))))))
 
 (defun %field-slot (field scope file types package)
   (let* ((name (getf field :name))
@@ -357,6 +423,15 @@ the list of every class and enum symbol defined (imports included)."
     ((eq default :-inf) float-features:double-float-negative-infinity)
     ((eq default :nan) float-features:double-float-nan)
     (t default)))
+
+(defun proto-default-value (default facts)
+  "Lisp value of a field's [default = …] option: DEFAULT as parsed (the
+\"default\" entry of the field's :options), FACTS the field's :proto slot
+annotation (or an extension field's facts). :true / :false → T / NIL, an
+enum name → its keyword, bytes → an octet vector, integer for float/double →
+double-float, :inf / :-inf / :nan → the double; anything else as given.
+The value the slot initforms made from a .proto hold."
+  (%default-value default facts))
 
 
 ;;; Extensions and services ----------------------------------------------
