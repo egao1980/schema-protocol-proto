@@ -244,13 +244,25 @@ identifiers). One statement holds one kind, as protoc requires."
                                 lo))))
           while (%sym-p #\,) do (%advance))))
 
-(defun %field (label &key oneof)
+(defun %field-number (numbers)
+  "Read and reserve a field number in this message or extension block."
+  (let* ((token (%tok))
+         (number (%int-lit)))
+    (flet ((invalid (reason)
+             (%proto-error (third token) (fourth token) "~a field number ~d" reason number)))
+      (unless (<= 1 number 536870911) (invalid "out-of-range"))
+      (when (<= 19000 number 19999) (invalid "reserved"))
+      (when (gethash number numbers) (invalid "duplicate")))
+    (setf (gethash number numbers) t)
+    number))
+
+(defun %field (numbers label &key oneof)
   "TYPE NAME = NUMBER [opts] ; — or a proto2 group. → (values field nested-message)."
   (let ((type (%ident)))
     (if (string= type "group")
-        (let* ((gname (%ident)))
+        (let ((gname (%ident)))
           (%expect-sym #\=)
-          (let* ((number (%int-lit))
+          (let* ((number (%field-number numbers))
                  (options (%field-options))
                  (body (%message-body gname)))
             (values (list :name (string-downcase gname) :type gname :number number
@@ -258,14 +270,14 @@ identifiers). One statement holds one kind, as protoc requires."
                     body)))
         (let ((name (%ident)))
           (%expect-sym #\=)
-          (let* ((number (%int-lit))
+          (let* ((number (%field-number numbers))
                  (options (%field-options)))
             (%expect-sym #\;)
             (values (list :name name :type type :number number :label label
                           :options options :oneof oneof)
                     nil))))))
 
-(defun %map-field ()
+(defun %map-field (numbers)
   "After `map`: < K , V > NAME = NUMBER [opts] ;"
   (%expect-sym #\<)
   (let ((key (%ident)))
@@ -274,7 +286,7 @@ identifiers). One statement holds one kind, as protoc requires."
       (%expect-sym #\>)
       (let ((name (%ident)))
         (%expect-sym #\=)
-        (let* ((number (%int-lit)) (options (%field-options)))
+        (let* ((number (%field-number numbers)) (options (%field-options)))
           (%expect-sym #\;)
           (list :name name :type "map" :number number :label :repeated
                 :options options :map (cons key value)))))))
@@ -304,7 +316,8 @@ USE-VALUE restart dropped it."
 
 (defun %message-block (name)
   (%expect-sym #\{)
-  (let ((fields '()) (messages '()) (enums '()) (oneofs '()) (reserved '()) (options '())
+  (let ((numbers (make-hash-table))
+        (fields '()) (messages '()) (enums '()) (oneofs '()) (reserved '()) (options '())
         (extends '()) (extension-ranges '()))
     (flet ((add-field (field nested)
              (push field fields)
@@ -334,15 +347,15 @@ USE-VALUE restart dropped it."
                                    ((%word-p "option") (%advance) (%option-statement))
                                    ((eq (%kind) :eof) (%fail "unterminated oneof ~a" oname))
                                    (t (multiple-value-call #'add-field
-                                        (%field nil :oneof oname)))))
+                                                           (%field numbers nil :oneof oname)))))
                     (%advance)))
                  ((and (%word-p "map") (eq (first (second *tokens*)) :symbol)
                        (eql (second (second *tokens*)) #\<))
-                  (%advance) (push (%map-field) fields))
+                  (%advance) (push (%map-field numbers) fields))
                  ((or (%word-p "optional") (%word-p "required") (%word-p "repeated"))
                   (let ((label (%label)))
-                    (multiple-value-call #'add-field (%field label))))
-                 (t (multiple-value-call #'add-field (%field nil))))))
+                    (multiple-value-call #'add-field (%field numbers label))))
+                 (t (multiple-value-call #'add-field (%field numbers nil))))))
     (%advance)
     (list :name name :fields (nreverse fields) :messages (nreverse messages)
           :enums (nreverse enums) :oneofs (nreverse oneofs) :reserved reserved
@@ -351,7 +364,7 @@ USE-VALUE restart dropped it."
 
 (defun %extend-body ()
   "After `extend`: TYPE { fields } → (:extendee \"TYPE\" :fields (field …))."
-  (let ((extendee (%ident)) (fields '()))
+  (let ((extendee (%ident)) (numbers (make-hash-table)) (fields '()))
     (%expect-sym #\{)
     (loop until (%sym-p #\})
           do (cond
@@ -361,7 +374,7 @@ USE-VALUE restart dropped it."
                                  (%label))))
                     (when (%word-p "group")
                       (%fail "group extensions are not supported"))
-                    (push (%field label) fields)))))
+                    (push (%field numbers label) fields)))))
     (%advance)
     (list :extendee extendee :fields (nreverse fields))))
 

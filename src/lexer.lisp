@@ -137,7 +137,10 @@ The default, 100, is protobuf's own recursion limit (TextFormat, CodedInputStrea
                     (let ((s pos) (k (if (char= e #\u) 4 8)))
                       (loop repeat k while (and (peek) (digit-char-p (peek) 16)) do (next))
                       (unless (= (- pos s) k) (%proto-error l c "bad \\~a escape" e))
-                      (string (code-char (parse-integer text :start s :end pos :radix 16)))))
+                      (let ((code (parse-integer text :start s :end pos :radix 16)))
+                        (string (or (and (<= code #x10ffff) (< code char-code-limit)
+                                         (code-char code))
+                                    (%proto-error l c "invalid Unicode escape U+~x" code))))))
                    (t
                     (if (and e (digit-char-p e 8))
                         (let ((v (digit-char-p e 8)))
