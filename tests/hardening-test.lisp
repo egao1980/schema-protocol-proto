@@ -126,6 +126,28 @@
         (ok (null (getf b :messages)))
         (ok (equal '("y") (mapcar (lambda (f) (getf f :name)) (getf a :fields))))))))
 
+(deftest field-number-scope
+  ;; The same boundaries and collisions were checked with protoc 37.
+  (flet ((message (fields)
+           (parse-proto (format nil "syntax = \"proto3\"; message M { ~a }" fields))))
+    (dolist (number '(-1 0 19000 19999 536870912))
+      (ok (signals (message (format nil "int32 a = ~d;" number)) 'proto-schema-error)))
+    (dolist (number '(1 18999 20000 536870911))
+      (ok (message (format nil "int32 a = ~d;" number))))
+    (dolist (field '("int32 b = 1;"
+                     "map<string, int32> b = 1;"
+                     "oneof c { int32 b = 1; }"))
+      (ok (signals (message (concatenate 'string "int32 a = 1; " field))
+                   'proto-schema-error)))
+    (ok (message "int32 a = 1; message N { int32 b = 1; }")))
+  (ok (signals (parse-proto "extend M { optional int32 bad = 0; }")
+               'proto-schema-error)))
+
+(deftest unicode-escape-range
+  (ok (string= "A" (second (first (tokenize "\"\\U00000041\"")))))
+  (dolist (literal '("\"\\U00110000\"" "\"\\UFFFFFFFF\""))
+    (ok (signals (tokenize literal) 'proto-schema-error))))
+
 (deftest lexer-does-not-read-or-intern
   (testing "*read-base* does not change float literals"
     (let ((*read-base* 16))
